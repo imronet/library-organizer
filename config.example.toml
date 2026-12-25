@@ -1,0 +1,38 @@
+# library-organizer configuration example
+# Copy this file to config.toml and fill in your environment values.
+# Never commit config.toml or real tokens/IPs to version control.
+
+# Base URL of The Courier HTTP handoff service on The Beast (Tailscale/LAN)
+beast_base_url = "http://100.64.0.10:8787"
+
+# Shared Bearer token for authenticating requests to The Courier and POST /wake
+lan_token = "replace-with-a-long-random-shared-secret"
+
+# Local interface and port where the /wake and /health HTTP server listens.
+# Bind strictly to a specific Tailscale, LAN, or loopback address (never 0.0.0.0).
+wake_bind_addr = "100.64.0.20:8788"
+
+# Staging directory for incoming downloads (must be on the same volume as organized_dir
+# so file moves are atomic via rename)
+staging_dir = "E:\\Media\\Music\\_Staging"
+
+# Root directory for the organized lossless music library
+organized_dir = "E:\\Media\\Music\\Organizada"
+
+# Destination directory for tracks missing both artist and album metadata
+untagged_dir = "E:\\Media\\Music\\Sin tags"
+
+# Local SQLite database tracking processed and acknowledged job IDs
+state_db_path = "E:\\Media\\Music\\_State\\state.db"
+
+# Fallback polling interval in seconds (in addition to startup sync and instant POST /wake)
+poll_interval_secs = 300
+
+# HTTP client timeout in seconds for requests to The Courier
+http_timeout_secs = 60
+
+# Optional directory for daily rotating log files (defaults to <state_db_path parent>/logs)
+# log_dir = "E:\\Media\\Music\\_State\\logs"
+
+# Optional customizable release type folder name for full albums (UTF-8)
+# albums_dir_name = "Álbumes"

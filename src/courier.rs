@@ -1,0 +1,420 @@
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Once;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tracing::{debug, info};
+use ureq::Agent;
+
+static INIT_TLS_PROVIDER: Once = Once::new();
+
+fn ensure_rustls_ring_provider() {
+    INIT_TLS_PROVIDER.call_once(|| {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
+use crate::security::{
+    encode_rel_path_for_url, hex_encode, percent_encode_segment, resolve_staging_path, sha256_file,
+    validate_job_id, validate_rel_path,
+};
+
+pub const EXPECTED_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PendingResponse {
+    pub jobs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ManifestFile {
+    pub rel_path: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct JobManifest {
+    pub schema_version: u32,
+    pub job_id: String,
+    pub created_at: String,
+    pub files: Vec<ManifestFile>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AckPayload {
+    pub job_id: String,
+    pub organized_count: usize,
+    pub untagged_count: usize,
+    pub status: String,
+}
+
+impl JobManifest {
+    pub fn validate(&self, expected_job_id: Option<&str>) -> Result<(), String> {
+        if self.schema_version != EXPECTED_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported manifest schema_version {} (expected {EXPECTED_SCHEMA_VERSION})",
+                self.schema_version
+            ));
+        }
+        validate_job_id(&self.job_id)?;
+        if let Some(expected) = expected_job_id {
+            if self.job_id != expected {
+                return Err(format!(
+                    "manifest job_id '{}' does not match requested job_id '{}'",
+                    self.job_id, expected
+                ));
+            }
+        }
+        for entry in &self.files {
+            validate_rel_path(&entry.rel_path)?;
+            if entry.sha256.len() != 64 || !entry.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!(
+                    "manifest entry '{}' has invalid sha256 '{}'",
+                    entry.rel_path, entry.sha256
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Validates every file listed in a local `_ready.json` manifest against size and SHA-256 on disk.
+pub fn verify_local_manifest(local_dir: &Path) -> Result<JobManifest, String> {
+    let manifest_path = local_dir.join(crate::organizer::MANIFEST_FILENAME);
+    let raw = fs::read_to_string(&manifest_path).map_err(|e| {
+        format!(
+            "failed to read local manifest '{}': {e}",
+            manifest_path.display()
+        )
+    })?;
+    let manifest: JobManifest = serde_json::from_str(&raw).map_err(|e| {
+        format!(
+            "failed to parse local manifest '{}': {e}",
+            manifest_path.display()
+        )
+    })?;
+    manifest.validate(None)?;
+
+    let canonical_root = local_dir.canonicalize().map_err(|e| {
+        format!(
+            "failed to canonicalize local dir '{}': {e}",
+            local_dir.display()
+        )
+    })?;
+
+    for entry in &manifest.files {
+        let rel = validate_rel_path(&entry.rel_path)?;
+        let full_path = local_dir.join(&rel);
+        let canonical_file = full_path.canonicalize().map_err(|e| {
+            format!(
+                "manifest file '{}' missing or unreadable at '{}': {e}",
+                entry.rel_path,
+                full_path.display()
+            )
+        })?;
+        if !canonical_file.starts_with(&canonical_root) {
+            return Err(format!(
+                "manifest file '{}' escapes local dir '{}'",
+                entry.rel_path,
+                canonical_root.display()
+            ));
+        }
+
+        let metadata = fs::metadata(&canonical_file).map_err(|e| {
+            format!(
+                "failed to stat local file '{}': {e}",
+                canonical_file.display()
+            )
+        })?;
+        if metadata.len() != entry.size_bytes {
+            return Err(format!(
+                "size mismatch for '{}': expected {} bytes, got {} bytes",
+                entry.rel_path,
+                entry.size_bytes,
+                metadata.len()
+            ));
+        }
+
+        let actual_sha = sha256_file(&canonical_file).map_err(|e| {
+            format!(
+                "failed to compute sha256 for '{}': {e}",
+                canonical_file.display()
+            )
+        })?;
+        if !actual_sha.eq_ignore_ascii_case(&entry.sha256) {
+            return Err(format!(
+                "SHA-256 mismatch for '{}': expected {}, got {}",
+                entry.rel_path, entry.sha256, actual_sha
+            ));
+        }
+    }
+
+    Ok(manifest)
+}
+
+pub struct CourierClient {
+    base_url: String,
+    auth_header: String,
+    agent: Agent,
+}
+
+impl CourierClient {
+    pub fn new(base_url: &str, lan_token: &str, timeout_secs: u64) -> Self {
+        ensure_rustls_ring_provider();
+        let timeout = Duration::from_secs(timeout_secs);
+        let config = ureq::config::Config::builder()
+            .timeout_connect(Some(timeout))
+            .timeout_send_request(Some(timeout))
+            .timeout_recv_response(Some(timeout))
+            .timeout_recv_body(Some(timeout))
+            .build();
+        let agent = Agent::new_with_config(config);
+
+        Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            auth_header: format!("Bearer {lan_token}"),
+            agent,
+        }
+    }
+
+    pub fn fetch_pending(&self) -> Result<Vec<String>, String> {
+        let url = format!("{}/handoff/pending", self.base_url);
+        let mut resp = self
+            .agent
+            .get(&url)
+            .header("Authorization", &self.auth_header)
+            .call()
+            .map_err(|e| format!("GET {url} failed: {e}"))?;
+
+        let parsed: PendingResponse = resp
+            .body_mut()
+            .read_json()
+            .map_err(|e| format!("failed to parse JSON from {url}: {e}"))?;
+        Ok(parsed.jobs)
+    }
+
+    pub fn fetch_manifest(&self, job_id: &str) -> Result<JobManifest, String> {
+        validate_job_id(job_id)?;
+        let encoded_id = percent_encode_segment(job_id);
+        let url = format!("{}/handoff/jobs/{encoded_id}/manifest", self.base_url);
+        let mut resp = self
+            .agent
+            .get(&url)
+            .header("Authorization", &self.auth_header)
+            .call()
+            .map_err(|e| format!("GET {url} failed: {e}"))?;
+
+        let manifest: JobManifest = resp
+            .body_mut()
+            .read_json()
+            .map_err(|e| format!("failed to parse manifest JSON from {url}: {e}"))?;
+        manifest.validate(Some(job_id))?;
+        Ok(manifest)
+    }
+
+    /// Downloads every file in `manifest` into `staging_dir/<job_id>`, verifying exact byte size
+    /// and streaming SHA-256 against the manifest. Aborts immediately on any mismatch.
+    pub fn download_and_verify_job(
+        &self,
+        staging_dir: &Path,
+        manifest: &JobManifest,
+    ) -> Result<PathBuf, String> {
+        manifest.validate(None)?;
+
+        let job_root = staging_dir.join(&manifest.job_id);
+        fs::create_dir_all(&job_root).map_err(|e| {
+            format!(
+                "failed to create job staging directory '{}': {e}",
+                job_root.display()
+            )
+        })?;
+
+        // Pre-validate every rel_path and destination containment before issuing any file request.
+        let mut planned_targets = Vec::with_capacity(manifest.files.len());
+        for entry in &manifest.files {
+            let target = resolve_staging_path(staging_dir, &manifest.job_id, &entry.rel_path)?;
+            planned_targets.push((entry, target));
+        }
+
+        let encoded_job_id = percent_encode_segment(&manifest.job_id);
+
+        for (entry, target) in planned_targets {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "failed to create staging parent '{}': {e}",
+                        parent.display()
+                    )
+                })?;
+                // Re-verify canonical containment after creating parent directories.
+                let _ = resolve_staging_path(staging_dir, &manifest.job_id, &entry.rel_path)?;
+            }
+
+            // Skip re-download if an existing staged file already matches exact size and SHA-256.
+            if target.is_file() {
+                if let Ok(meta) = fs::metadata(&target) {
+                    if meta.len() == entry.size_bytes {
+                        if let Ok(existing_hash) = sha256_file(&target) {
+                            if existing_hash.eq_ignore_ascii_case(&entry.sha256) {
+                                debug!(
+                                    job_id = %manifest.job_id,
+                                    rel_path = %entry.rel_path,
+                                    "reusing already verified staged file"
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let encoded_rel = encode_rel_path_for_url(&entry.rel_path)?;
+            let url = format!(
+                "{}/handoff/jobs/{encoded_job_id}/files/{encoded_rel}",
+                self.base_url
+            );
+            self.stream_file_verified(&url, &target, entry)?;
+        }
+
+        info!(
+            job_id = %manifest.job_id,
+            files = manifest.files.len(),
+            "downloaded and verified all files for job"
+        );
+        Ok(job_root)
+    }
+
+    fn stream_file_verified(
+        &self,
+        url: &str,
+        target: &Path,
+        entry: &ManifestFile,
+    ) -> Result<(), String> {
+        let mut resp = self
+            .agent
+            .get(url)
+            .header("Authorization", &self.auth_header)
+            .call()
+            .map_err(|e| format!("GET {url} failed: {e}"))?;
+
+        let part_path = target.with_extension(match target.extension().and_then(|e| e.to_str()) {
+            Some(ext) => format!("{ext}.part"),
+            None => "part".to_string(),
+        });
+
+        let stream_res = (|| -> Result<(u64, String), String> {
+            let mut reader = resp.body_mut().as_reader();
+            let mut file = File::create(&part_path).map_err(|e| {
+                format!(
+                    "failed to create staged file '{}': {e}",
+                    part_path.display()
+                )
+            })?;
+
+            let mut hasher = Sha256::new();
+            let mut total_bytes: u64 = 0;
+            let mut buf = [0u8; 64 * 1024];
+
+            loop {
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|e| format!("stream read failed for {url}: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                total_bytes = total_bytes
+                    .checked_add(n as u64)
+                    .ok_or_else(|| "downloaded byte counter overflow".to_string())?;
+                if total_bytes > entry.size_bytes {
+                    return Err(format!(
+                        "download exceeded manifest size_bytes ({}) for '{}'",
+                        entry.size_bytes, entry.rel_path
+                    ));
+                }
+                file.write_all(&buf[..n]).map_err(|e| {
+                    format!("failed to write staged file '{}': {e}", part_path.display())
+                })?;
+                hasher.update(&buf[..n]);
+            }
+
+            file.sync_all().map_err(|e| {
+                format!("failed to sync staged file '{}': {e}", part_path.display())
+            })?;
+            Ok((total_bytes, hex_encode(&hasher.finalize())))
+        })();
+
+        let (bytes_written, computed_sha) = match stream_res {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = fs::remove_file(&part_path);
+                return Err(err);
+            }
+        };
+
+        if bytes_written != entry.size_bytes {
+            let _ = fs::remove_file(&part_path);
+            return Err(format!(
+                "size mismatch for '{}': expected {} bytes, got {} bytes",
+                entry.rel_path, entry.size_bytes, bytes_written
+            ));
+        }
+
+        if !computed_sha.eq_ignore_ascii_case(&entry.sha256) {
+            let _ = fs::remove_file(&part_path);
+            return Err(format!(
+                "SHA-256 mismatch for '{}': expected {}, got {}",
+                entry.rel_path, entry.sha256, computed_sha
+            ));
+        }
+
+        if target.exists() {
+            let _ = fs::remove_file(target);
+        }
+        fs::rename(&part_path, target).map_err(|e| {
+            let _ = fs::remove_file(&part_path);
+            format!(
+                "failed to finalize staged file '{}' -> '{}': {e}",
+                part_path.display(),
+                target.display()
+            )
+        })?;
+
+        Ok(())
+    }
+
+    pub fn send_ack(
+        &self,
+        job_id: &str,
+        organized_count: usize,
+        untagged_count: usize,
+    ) -> Result<(), String> {
+        validate_job_id(job_id)?;
+        let encoded_id = percent_encode_segment(job_id);
+        let url = format!("{}/handoff/jobs/{encoded_id}/ack", self.base_url);
+        let payload = AckPayload {
+            job_id: job_id.to_string(),
+            organized_count,
+            untagged_count,
+            status: "delivered".to_string(),
+        };
+
+        self.agent
+            .post(&url)
+            .header("Authorization", &self.auth_header)
+            .send_json(&payload)
+            .map_err(|e| format!("POST {url} failed: {e}"))?;
+
+        info!(
+            job_id = %job_id,
+            organized_count,
+            untagged_count,
+            "acknowledged job delivery to The Courier"
+        );
+        Ok(())
+    }
+}
