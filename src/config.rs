@@ -11,6 +11,8 @@ use crate::organizer::{
 pub const DEFAULT_WAKE_BIND_ADDR: &str = "127.0.0.1:8788";
 pub const DEFAULT_POLL_INTERVAL_SECS: u64 = 300;
 pub const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 60;
+pub const DEFAULT_NOTIFICATIONS_ENABLED: bool = true;
+pub const APPDATA_CONFIG_SUBPATH: &[&str] = &["CERBERONI", "library-organizer", "config.toml"];
 
 fn default_wake_bind_addr() -> String {
     DEFAULT_WAKE_BIND_ADDR.to_string()
@@ -36,6 +38,10 @@ fn default_eps_dir_name() -> String {
     DEFAULT_EPS_DIR.to_string()
 }
 
+fn default_notifications_enabled() -> bool {
+    DEFAULT_NOTIFICATIONS_ENABLED
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     pub beast_base_url: String,
@@ -58,6 +64,8 @@ pub struct Config {
     pub singles_dir_name: String,
     #[serde(default = "default_eps_dir_name")]
     pub eps_dir_name: String,
+    #[serde(default = "default_notifications_enabled")]
+    pub notifications_enabled: bool,
 }
 
 impl Config {
@@ -135,9 +143,62 @@ impl Config {
     }
 }
 
+/// Resolves the `config.toml` path for the tray GUI binary:
+/// 1. Explicit `--config <path>` if provided.
+/// 2. `config.toml` alongside the current executable.
+/// 3. `%APPDATA%\CERBERONI\library-organizer\config.toml`.
+pub fn resolve_config_path(explicit: Option<&Path>) -> Result<PathBuf, String> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let appdata_dir = std::env::var_os("APPDATA").map(PathBuf::from);
+    resolve_config_path_with(explicit, exe_dir.as_deref(), appdata_dir.as_deref())
+}
+
+pub fn resolve_config_path_with(
+    explicit: Option<&Path>,
+    exe_dir: Option<&Path>,
+    appdata_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if let Some(path) = explicit {
+        return Ok(path.to_path_buf());
+    }
+
+    let mut checked = Vec::new();
+
+    if let Some(dir) = exe_dir {
+        let candidate = dir.join("config.toml");
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        checked.push(candidate.display().to_string());
+    }
+
+    if let Some(appdata) = appdata_dir {
+        let mut candidate = appdata.to_path_buf();
+        for segment in APPDATA_CONFIG_SUBPATH {
+            candidate.push(segment);
+        }
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        checked.push(candidate.display().to_string());
+    }
+
+    Err(format!(
+        "no config.toml found (checked: {})",
+        if checked.is_empty() {
+            "none".to_string()
+        } else {
+            checked.join(", ")
+        }
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
 
     fn sample_config() -> Config {
         Config {
@@ -154,6 +215,7 @@ mod tests {
             albums_dir_name: DEFAULT_ALBUMS_DIR.to_string(),
             singles_dir_name: DEFAULT_SINGLES_DIR.to_string(),
             eps_dir_name: DEFAULT_EPS_DIR.to_string(),
+            notifications_enabled: true,
         }
     }
 
@@ -172,5 +234,43 @@ mod tests {
         let cfg = sample_config();
         assert!(cfg.validate(true).is_ok());
         assert_eq!(cfg.release_labels().albums, "Álbumes");
+        assert!(cfg.notifications_enabled);
+    }
+
+    #[test]
+    fn resolves_config_path_by_precedence() {
+        let dir = tempdir().unwrap();
+        let exe_dir = dir.path().join("bin");
+        let appdata_dir = dir.path().join("appdata");
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(appdata_dir.join("CERBERONI").join("library-organizer")).unwrap();
+
+        let explicit = dir.path().join("custom.toml");
+        assert_eq!(
+            resolve_config_path_with(Some(&explicit), Some(&exe_dir), Some(&appdata_dir)).unwrap(),
+            explicit
+        );
+
+        // Neither exists yet -> error
+        assert!(resolve_config_path_with(None, Some(&exe_dir), Some(&appdata_dir)).is_err());
+
+        // AppData fallback exists
+        let appdata_cfg = appdata_dir
+            .join("CERBERONI")
+            .join("library-organizer")
+            .join("config.toml");
+        fs::write(&appdata_cfg, "# appdata").unwrap();
+        assert_eq!(
+            resolve_config_path_with(None, Some(&exe_dir), Some(&appdata_dir)).unwrap(),
+            appdata_cfg
+        );
+
+        // Executable-adjacent config takes precedence over AppData
+        let exe_cfg = exe_dir.join("config.toml");
+        fs::write(&exe_cfg, "# exe").unwrap();
+        assert_eq!(
+            resolve_config_path_with(None, Some(&exe_dir), Some(&appdata_dir)).unwrap(),
+            exe_cfg
+        );
     }
 }

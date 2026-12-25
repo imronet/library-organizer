@@ -35,6 +35,15 @@ pub struct JobRecord {
     pub untagged_count: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredJobSummary {
+    pub job_id: String,
+    pub status: JobStatus,
+    pub organized_count: usize,
+    pub untagged_count: usize,
+    pub updated_at: i64,
+}
+
 pub struct StateDb {
     conn: Connection,
 }
@@ -129,6 +138,46 @@ impl StateDb {
             )
             .map_err(|e| format!("failed to persist job '{job_id}': {e}"))?;
         Ok(())
+    }
+
+    pub fn list_recent_jobs(&self, limit: usize) -> Result<Vec<StoredJobSummary>, String> {
+        let lim = i64::try_from(limit).unwrap_or(50);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT job_id, status, organized_count, untagged_count, updated_at
+                 FROM jobs
+                 ORDER BY updated_at DESC, rowid DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| format!("failed to prepare recent jobs query: {e}"))?;
+
+        let rows = stmt
+            .query_map(params![lim], |r| {
+                let id: String = r.get(0)?;
+                let status_str: String = r.get(1)?;
+                let organized: i64 = r.get(2)?;
+                let untagged: i64 = r.get(3)?;
+                let updated_at: i64 = r.get(4)?;
+                Ok((id, status_str, organized, untagged, updated_at))
+            })
+            .map_err(|e| format!("failed to execute recent jobs query: {e}"))?;
+
+        let mut results = Vec::new();
+        for row in rows {
+            let (id, status_str, organized, untagged, updated_at) =
+                row.map_err(|e| format!("failed to decode job row: {e}"))?;
+            if let Some(status) = JobStatus::parse(&status_str) {
+                results.push(StoredJobSummary {
+                    job_id: id,
+                    status,
+                    organized_count: usize::try_from(organized).unwrap_or(0),
+                    untagged_count: usize::try_from(untagged).unwrap_or(0),
+                    updated_at,
+                });
+            }
+        }
+        Ok(results)
     }
 }
 

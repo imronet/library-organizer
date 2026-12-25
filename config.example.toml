@@ -36,3 +36,6 @@ http_timeout_secs = 60
 
 # Optional customizable release type folder name for full albums (UTF-8)
 # albums_dir_name = "Álbumes"
+
+# Enable native Windows Toast notifications in library-organizer-tray (default true)
+# notifications_enabled = true

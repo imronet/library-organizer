@@ -1,14 +1,25 @@
 [package]
 name = "library-organizer"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
-description = "Lightweight Windows daemon that pulls, verifies (SHA-256), and organizes lossless music deliveries over Tailscale/LAN."
+description = "Lightweight Windows daemon and system tray GUI that pulls, verifies (SHA-256), and organizes lossless music deliveries over Tailscale/LAN."
 license = "GPL-3.0-or-later"
 repository = "https://github.com/imronet/library-organizer"
 
+[[bin]]
+name = "library-organizer"
+path = "src/main.rs"
+
+[[bin]]
+name = "library-organizer-tray"
+path = "src/bin/library_organizer_tray.rs"
+
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4.5", features = ["derive"] }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow"] }
 lofty = "0.22"
+muda = "0.22"
 regex = "1.11"
 rusqlite = { version = "0.32", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
@@ -20,7 +31,17 @@ toml = "0.8"
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tray-icon = { version = "0.29", default-features = false }
 ureq = { version = "3.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
+
+[target.'cfg(windows)'.dependencies]
+tauri-winrt-notification = "0.9"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 tempfile = "3.14"

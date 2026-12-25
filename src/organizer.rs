@@ -302,6 +302,8 @@ pub struct OrganizeSummary {
     pub untagged_count: usize,
     pub duplicates_skipped: usize,
     pub extras_moved: usize,
+    pub primary_destination: Option<PathBuf>,
+    pub release_titles: Vec<String>,
 }
 
 #[derive(Default)]
@@ -346,6 +348,7 @@ pub fn organize_directory(
     collect_files_by_folder(source_root, &mut buckets)?;
 
     let mut summary = OrganizeSummary::default();
+    let mut global_votes: BTreeMap<PathBuf, usize> = BTreeMap::new();
 
     for (folder_path, mut bucket) in buckets {
         bucket.audio_files.sort();
@@ -396,12 +399,18 @@ pub fn organize_directory(
                         .join(release_type)
                         .join(dir_album);
 
+                    let release_label = format!("{} - {}", meta.principal_artist, meta.album);
+                    if !summary.release_titles.contains(&release_label) {
+                        summary.release_titles.push(release_label);
+                    }
+
                     let outcome = move_file_idempotent(audio_path, &album_dest, file_name)?;
                     summary.organized_count += 1;
                     if matches!(outcome, MoveOutcome::AlreadyPresent(_)) {
                         summary.duplicates_skipped += 1;
                     }
-                    *destination_votes.entry(album_dest).or_insert(0) += 1;
+                    *destination_votes.entry(album_dest.clone()).or_insert(0) += 1;
+                    *global_votes.entry(album_dest).or_insert(0) += 1;
                 }
             }
         }
@@ -432,6 +441,8 @@ pub fn organize_directory(
             "finished organizing folder"
         );
     }
+
+    summary.primary_destination = majority_destination(&global_votes).cloned();
 
     let manifest_path = source_root.join(MANIFEST_FILENAME);
     if manifest_path.is_file() {
