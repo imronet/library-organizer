@@ -1,18 +1,23 @@
 # library-organizer
 
-Lightweight Windows daemon written in Rust (~2-4 MB RAM, 0% CPU at rest) that pulls lossless music deliveries from a local server (The Beast / The Courier) over Tailscale/LAN, verifies every file via streaming SHA-256 against `_ready.json`, and organizes the library atomically on disk.
+Lightweight Windows daemon and system tray GUI written in Rust that pulls lossless music deliveries from a local server (The Beast / The Courier) over Tailscale/LAN, verifies every file via streaming SHA-256 against `_ready.json`, and organizes the library atomically on disk.
 
-This v2 daemon replaces the legacy Python/CustomTkinter GUI script (`script.py`) with a single self-contained native binary, zero async runtime overhead, SQLite idempotency, and hardened path/metadata handling.
+This project provides two native binaries sharing 100% of the core daemon, verification, and organization engine (`src/lib.rs`):
+
+- **`library-organizer.exe`** — Headless CLI for resident daemon mode, one-shot/local smoke runs, and manual orphan rescue.
+- **`library-organizer-tray.exe`** — Native Windows system tray GUI (`tray-icon` + `muda` + `eframe`/`egui`) with zero console window, single-instance guard, on-demand Mythic Signal 02 control panel, live bounded logs, native Windows Toast notifications, and per-user Windows autostart (`HKCU\...\Run`).
 
 ## Architecture
 
 - **Synchronous, zero-runtime footprint**: Uses `ureq` (with `rustls`) for outbound HTTPS/HTTP calls, `tiny_http` for the local `/wake` and `/health` listener, `lofty` for native ALAC/M4A, FLAC, MP3, and WAV metadata parsing, `sha2` for streaming integrity checks, and bundled `rusqlite` for idempotent job state.
 - **Event-driven with fallback polling**: Performs a sync immediately at startup, sleeps on a `Condvar` (0% CPU) until woken instantaneously by `POST /wake`, and falls back to `poll_interval_secs` (default 300s).
+- **Tailscale-tolerant startup**: If binding `wake_bind_addr` fails at Windows log-on because the Tailscale IP is not yet assigned (`WSAEADDRNOTAVAIL` / `os error 10049`), the daemon does not crash—it enters `WaitingForNetwork`, retries every 5 seconds with gentle backoff until the interface comes up, and remains strictly fail-closed (never falls back to `0.0.0.0` or `::`).
 - **Security & integrity**:
   - Constant-time Bearer token validation on `POST /wake`.
   - Strict `rel_path` and `job_id` validation blocking path traversal (`..`), drive letters, absolute roots, NUL bytes, symlinks, and Windows reserved device names.
   - Streaming SHA-256 and exact byte-size verification in `staging_dir/<job_id>` before organizing; `POST /ack` is never sent if any check fails.
   - Refuses wildcard bind addresses (`0.0.0.0` / `::`) for `wake_bind_addr`.
+  - Never exposes `lan_token` in clear in the GUI or logs.
 
 ## Organization Rules
 
@@ -60,26 +65,87 @@ untagged_dir = "E:\\Media\\Music\\Sin tags"
 state_db_path = "E:\\Media\\Music\\_State\\state.db"
 poll_interval_secs = 300
 http_timeout_secs = 60
+notifications_enabled = true
 ```
 
 Keep `staging_dir` and `organized_dir` on the same filesystem volume so moves complete atomically via `rename`.
 
+### Automatic `config.toml` resolution (`library-organizer-tray.exe`)
+
+When launched without `--config`, `library-organizer-tray.exe` searches for `config.toml` in order:
+
+1. Explicit `--config <path>` CLI argument (if provided).
+2. `config.toml` in the same folder as `library-organizer-tray.exe`.
+3. `%APPDATA%\CERBERONI\library-organizer\config.toml`.
+
 ## Build (Release)
 
-Prerequisites: Rust stable toolchain (`rustup`, MSVC build tools on Windows).
+Prerequisites: Rust stable toolchain (`rustup`, MSVC or MinGW-w64 UCRT build tools on Windows).
 
 ```powershell
 cargo test
 cargo build --release
 ```
 
-The release binary is generated at:
+Both release binaries are generated at:
 
 ```text
 target\release\library-organizer.exe
+target\release\library-organizer-tray.exe
 ```
 
-## CLI Usage
+## Windows Tray GUI Usage (`library-organizer-tray.exe`)
+
+1. Copy `target\release\library-organizer-tray.exe` and your `config.toml` to a stable folder (for example, `C:\Tools\library-organizer\`), or store `config.toml` at `%APPDATA%\CERBERONI\library-organizer\config.toml`.
+2. Double-click `library-organizer-tray.exe` (or run `.\library-organizer-tray.exe --config "C:\Path\To\config.toml"`).
+   - Starts with no console window and its panel hidden in the Windows system tray.
+   - Single-instance guard prevents two processes from competing for port 8788; launching a second time brings the existing panel to the foreground and exits cleanly.
+
+### Tray Icon States
+
+The embedded icon reflects live daemon state (no external `.ico` files required):
+
+- **Amber / Slate**: Waiting for Tailscale/network (`WSAEADDRNOTAVAIL` retry), disconnected from The Beast, or paused.
+- **Green**: Active and idle (0% CPU).
+- **Cyan**: Synchronizing, downloading, SHA-256 verifying, or organizing a delivery.
+- **Red**: Last cycle failed (e.g., SHA-256 mismatch, token rejected 401, or bind error).
+
+### Tray Context Menu & On-Demand Panel
+
+- **Left-click / Double-click** on the tray icon (or **Abrir panel** in the right-click menu) opens the compact Mythic Signal 02 control panel (`640x460`).
+- Clicking the window **X** button hides the panel back to the tray without stopping the daemon.
+- Right-click menu actions:
+  - Read-only status line (`Estado: ...`)
+  - **Abrir panel**
+  - **Sincronizar ahora** (triggers immediate poll against `/handoff/pending`)
+  - **Pausar / Reanudar sincronizacion automatica**
+  - **Abrir carpeta Organizada** (opens `organized_dir` in Windows Explorer)
+  - **Abrir config.toml** (opens configuration in your default editor)
+  - **Iniciar con Windows** (checkbox toggling per-user autostart)
+  - **Salir** (orderly daemon shutdown and immediate release of `wake_bind_addr`)
+- Inside the panel:
+  - **Resumen**: Beast + Wake Server connection badges, active transfer/SHA-256 progress card, and recent delivery history with direct folder links.
+  - **Logs**: Bounded in-memory live log viewer (last 300 lines) with **Copiar logs**.
+  - **Ajustes**: Active paths, intervals, `lan_token` hidden, **Iniciar con Windows** toggle, and **Recargar config.toml**.
+
+### Native Windows Toast Notifications
+
+- Fires a clean Windows Toast when a delivery finishes SHA-256 verification, organization, and `POST /ack`.
+- Fires a deduplicated warning Toast on persistent errors (such as SHA-256 mismatch or HTTP 401) without spamming on every poll.
+- Enabled by default; set `notifications_enabled = false` in `config.toml` to silence notifications.
+
+### Automatic Startup on Windows (Per-User, No Admin Required)
+
+Enable **Iniciar con Windows** directly from the tray menu or the **Ajustes** tab. This writes or removes the user-level Registry entry:
+
+```text
+HKCU\Software\Microsoft\Windows\CurrentVersion\Run
+Value: CERBERONI_LibraryOrganizerTray
+```
+
+pointing to the current `library-organizer-tray.exe` path (and preserving `--config <path>` if launched with one). No administrator privileges or Task Scheduler wrapper scripts are needed.
+
+## CLI Usage (`library-organizer.exe`)
 
 ```powershell
 # Resident daemon mode
@@ -96,14 +162,9 @@ target\release\library-organizer.exe
 .\library-organizer.exe rescue --source "E:\Media\Music\_Orphans" --dest "E:\Media\Music\Organizada"
 ```
 
-## Running on Windows (Task Scheduler, At Log On, Hidden)
+## Headless Task Scheduler Option (CLI Only)
 
-Register the daemon as a user-session scheduled task instead of a Windows Service in Session 0. Running at user log-on preserves access to user-level drives, Tailscale connectivity, and local permissions while keeping the process completely hidden with no console window.
-
-1. Copy `target\release\library-organizer.exe` and your `config.toml` to a stable folder (for example, `C:\Tools\library-organizer\`).
-2. Create a minimal VBScript or use Task Scheduler's **Hidden** flag with `wscript.exe` (or run directly via `Register-ScheduledTask` in a non-interactive user session).
-
-Example PowerShell registration (run in an elevated or user PowerShell terminal, replacing paths with your local installation directory):
+If you prefer running the headless CLI binary (`library-organizer.exe`) without the tray GUI, register a user-session scheduled task at log-on:
 
 ```powershell
 $ExePath = "C:\Tools\library-organizer\library-organizer.exe"
@@ -139,17 +200,9 @@ Register-ScheduledTask `
     -Description "Syncs, verifies (SHA-256), and organizes lossless music deliveries"
 ```
 
-Note on hiding the console window completely on Windows 10/11:
-- Setting `-Hidden` hides the task in Task Scheduler UI. To also avoid a visible console window in an interactive logon session, either wrap the launch in a 1-line `launcher.vbs`:
-  ```vbscript
-  CreateObject("WScript.Shell").Run """C:\Tools\library-organizer\library-organizer.exe"" daemon --config ""C:\Tools\library-organizer\config.toml""", 0, False
-  ```
-  and set `-Execute "wscript.exe"` with `-Argument "`"C:\Tools\library-organizer\launcher.vbs`""`, or configure the task with **Run whether user is logged on or not** (which runs non-interactively without a console window, still under your user account rather than LocalSystem).
-
-Verify the daemon is healthy after starting the task:
+Verify the daemon is healthy after starting:
 
 ```powershell
-Start-ScheduledTask -TaskName "LibraryOrganizerDaemon"
 Invoke-RestMethod -Uri "http://100.64.0.20:8788/health"
 ```
 

@@ -157,6 +157,24 @@ pub fn verify_local_manifest(local_dir: &Path) -> Result<JobManifest, String> {
     Ok(manifest)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferPhase {
+    DownloadingAndVerifying,
+    Organizing,
+    Acknowledging,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferProgress {
+    pub job_id: String,
+    pub phase: TransferPhase,
+    pub current_file: String,
+    pub file_index: usize,
+    pub total_files: usize,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+}
+
 pub struct CourierClient {
     base_url: String,
     auth_header: String,
@@ -224,6 +242,20 @@ impl CourierClient {
         staging_dir: &Path,
         manifest: &JobManifest,
     ) -> Result<PathBuf, String> {
+        self.download_and_verify_job_with_progress(staging_dir, manifest, |_| {})
+    }
+
+    /// Same as `download_and_verify_job`, invoking `on_progress` as files and bytes are streamed
+    /// and verified with SHA-256.
+    pub fn download_and_verify_job_with_progress<F>(
+        &self,
+        staging_dir: &Path,
+        manifest: &JobManifest,
+        mut on_progress: F,
+    ) -> Result<PathBuf, String>
+    where
+        F: FnMut(TransferProgress),
+    {
         manifest.validate(None)?;
 
         let job_root = staging_dir.join(&manifest.job_id);
@@ -236,14 +268,29 @@ impl CourierClient {
 
         // Pre-validate every rel_path and destination containment before issuing any file request.
         let mut planned_targets = Vec::with_capacity(manifest.files.len());
+        let mut bytes_total: u64 = 0;
         for entry in &manifest.files {
             let target = resolve_staging_path(staging_dir, &manifest.job_id, &entry.rel_path)?;
+            bytes_total = bytes_total.saturating_add(entry.size_bytes);
             planned_targets.push((entry, target));
         }
 
+        let total_files = planned_targets.len();
+        let mut completed_bytes: u64 = 0;
         let encoded_job_id = percent_encode_segment(&manifest.job_id);
 
-        for (entry, target) in planned_targets {
+        for (idx, (entry, target)) in planned_targets.into_iter().enumerate() {
+            let file_index = idx + 1;
+            on_progress(TransferProgress {
+                job_id: manifest.job_id.clone(),
+                phase: TransferPhase::DownloadingAndVerifying,
+                current_file: entry.rel_path.clone(),
+                file_index,
+                total_files,
+                bytes_done: completed_bytes,
+                bytes_total,
+            });
+
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent).map_err(|e| {
                     format!(
@@ -266,6 +313,16 @@ impl CourierClient {
                                     rel_path = %entry.rel_path,
                                     "reusing already verified staged file"
                                 );
+                                completed_bytes = completed_bytes.saturating_add(entry.size_bytes);
+                                on_progress(TransferProgress {
+                                    job_id: manifest.job_id.clone(),
+                                    phase: TransferPhase::DownloadingAndVerifying,
+                                    current_file: entry.rel_path.clone(),
+                                    file_index,
+                                    total_files,
+                                    bytes_done: completed_bytes,
+                                    bytes_total,
+                                });
                                 continue;
                             }
                         }
@@ -278,7 +335,28 @@ impl CourierClient {
                 "{}/handoff/jobs/{encoded_job_id}/files/{encoded_rel}",
                 self.base_url
             );
-            self.stream_file_verified(&url, &target, entry)?;
+            let job_id_ref = &manifest.job_id;
+            self.stream_file_verified(&url, &target, entry, |file_bytes| {
+                on_progress(TransferProgress {
+                    job_id: job_id_ref.clone(),
+                    phase: TransferPhase::DownloadingAndVerifying,
+                    current_file: entry.rel_path.clone(),
+                    file_index,
+                    total_files,
+                    bytes_done: completed_bytes.saturating_add(file_bytes),
+                    bytes_total,
+                });
+            })?;
+            completed_bytes = completed_bytes.saturating_add(entry.size_bytes);
+            on_progress(TransferProgress {
+                job_id: manifest.job_id.clone(),
+                phase: TransferPhase::DownloadingAndVerifying,
+                current_file: entry.rel_path.clone(),
+                file_index,
+                total_files,
+                bytes_done: completed_bytes,
+                bytes_total,
+            });
         }
 
         info!(
@@ -289,12 +367,16 @@ impl CourierClient {
         Ok(job_root)
     }
 
-    fn stream_file_verified(
+    fn stream_file_verified<F>(
         &self,
         url: &str,
         target: &Path,
         entry: &ManifestFile,
-    ) -> Result<(), String> {
+        mut on_bytes: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(u64),
+    {
         let mut resp = self
             .agent
             .get(url)
@@ -318,6 +400,7 @@ impl CourierClient {
 
             let mut hasher = Sha256::new();
             let mut total_bytes: u64 = 0;
+            let mut last_reported_bytes: u64 = 0;
             let mut buf = [0u8; 64 * 1024];
 
             loop {
@@ -340,6 +423,11 @@ impl CourierClient {
                     format!("failed to write staged file '{}': {e}", part_path.display())
                 })?;
                 hasher.update(&buf[..n]);
+
+                if total_bytes.saturating_sub(last_reported_bytes) >= 256 * 1024 {
+                    last_reported_bytes = total_bytes;
+                    on_bytes(total_bytes);
+                }
             }
 
             file.sync_all().map_err(|e| {

@@ -15,8 +15,9 @@ use library_organizer::daemon::{run_local_dir_once, sync_pending_once};
 use library_organizer::organizer::{
     DEFAULT_ALBUMS_DIR, DEFAULT_EPS_DIR, DEFAULT_SINGLES_DIR, MANIFEST_FILENAME,
 };
+use library_organizer::runtime::{DaemonController, DaemonStatus, DeliveryOutcome, NotificationEvent};
 use library_organizer::security::{constant_time_token_eq, extract_bearer_token, sha256_file};
-use library_organizer::wake::{start_wake_server, WakeSignal};
+use library_organizer::wake::{start_wake_server, WakeServerStatus, WakeSignal};
 
 fn build_tagged_flac_bytes(
     artist: &str,
@@ -259,6 +260,7 @@ fn make_test_config(root: &std::path::Path, base_url: &str, token: &str) -> Conf
         albums_dir_name: DEFAULT_ALBUMS_DIR.to_string(),
         singles_dir_name: DEFAULT_SINGLES_DIR.to_string(),
         eps_dir_name: DEFAULT_EPS_DIR.to_string(),
+        notifications_enabled: true,
     }
 }
 
@@ -514,4 +516,98 @@ fn run_once_local_dir_verifies_ready_json_and_organizes() {
         .join("Looking at Your Pager")
         .join("01_pager.flac");
     assert!(expected.exists());
+}
+
+#[test]
+fn daemon_controller_syncs_emits_toast_event_pauses_and_shuts_down_cleanly() {
+    let token = "controller-test-secret";
+    let mock = MockCourierServer::start(token);
+    let workdir = tempdir().unwrap();
+    let cfg = make_test_config(workdir.path(), &mock.base_url, token);
+    let cfg_path = workdir.path().join("config.toml");
+
+    let track = build_tagged_flac_bytes("Rival Consoles", "Articulation", "2020", 6, 4);
+    let job_id = "job-tray-ctrl-01";
+    let manifest = JobManifest {
+        schema_version: 1,
+        job_id: job_id.to_string(),
+        created_at: "2024-11-01T15:00:00Z".to_string(),
+        files: vec![ManifestFile {
+            rel_path: "Articulation/01_track.flac".to_string(),
+            size_bytes: track.len() as u64,
+            sha256: sha256_bytes(&track),
+        }],
+    };
+
+    mock.state
+        .pending_jobs
+        .lock()
+        .unwrap()
+        .push(job_id.to_string());
+    mock.state
+        .manifests
+        .lock()
+        .unwrap()
+        .insert(job_id.to_string(), manifest);
+    mock.state
+        .files
+        .lock()
+        .unwrap()
+        .insert(format!("{job_id}/files/Articulation/01_track.flac"), track);
+
+    let notifications: Arc<Mutex<Vec<NotificationEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let notifications_clone = Arc::clone(&notifications);
+
+    let controller = DaemonController::start(
+        cfg_path,
+        cfg,
+        None,
+        Some(Arc::new(move |ev| {
+            notifications_clone.lock().unwrap().push(ev);
+        })),
+    )
+    .unwrap();
+
+    // Wait for initial startup sync to complete and wake server to listen
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let snap = controller.snapshot();
+        if snap.status == DaemonStatus::Idle
+            && matches!(snap.wake_status, WakeServerStatus::Listening(_))
+            && !snap.history.is_empty()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for DaemonController initial sync; snap={snap:?}"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    let snap = controller.snapshot();
+    assert_eq!(snap.history[0].job_id, job_id);
+    assert_eq!(snap.history[0].outcome, DeliveryOutcome::Ok);
+    assert!(snap.history[0].title.contains("Rival Consoles - Articulation"));
+
+    {
+        let evs = notifications.lock().unwrap();
+        assert_eq!(evs.len(), 1);
+        assert!(matches!(
+            &evs[0],
+            NotificationEvent::DeliveryCompleted {
+                job_id: j,
+                organized_count: 1,
+                ..
+            } if j == job_id
+        ));
+    }
+
+    // Pause / Resume state transitions
+    controller.set_paused(true);
+    assert_eq!(controller.snapshot().status, DaemonStatus::Paused);
+    controller.set_paused(false);
+    assert!(!controller.is_paused());
+
+    controller.shutdown();
 }
