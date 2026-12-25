@@ -25,9 +25,57 @@ use crate::security::{
 
 pub const EXPECTED_SCHEMA_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum PendingJobEntry {
+    Id(String),
+    Object { job_id: String },
+}
+
+impl PendingJobEntry {
+    pub fn into_job_id(self) -> String {
+        match self {
+            Self::Id(id) => id,
+            Self::Object { job_id } => job_id,
+        }
+    }
+
+    pub fn job_id(&self) -> &str {
+        match self {
+            Self::Id(id) => id,
+            Self::Object { job_id } => job_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PendingResponse {
-    pub jobs: Vec<String>,
+    pub jobs: Vec<PendingJobEntry>,
+}
+
+impl PendingResponse {
+    pub fn into_job_ids(self) -> Vec<String> {
+        self.jobs
+            .into_iter()
+            .map(PendingJobEntry::into_job_id)
+            .collect()
+    }
+}
+
+/// Builds `GET /handoff/jobs/<job_id>/files/<rel_path>` with segment-by-segment percent-encoding
+/// (preserving `/` separators while encoding spaces, `&`, `#`, `?`, `%`, and UTF-8 bytes).
+pub fn build_handoff_file_url(
+    base_url: &str,
+    job_id: &str,
+    rel_path: &str,
+) -> Result<String, String> {
+    validate_job_id(job_id)?;
+    let encoded_job_id = percent_encode_segment(job_id);
+    let encoded_rel = encode_rel_path_for_url(rel_path)?;
+    let trimmed_base = base_url.trim_end_matches('/');
+    Ok(format!(
+        "{trimmed_base}/handoff/jobs/{encoded_job_id}/files/{encoded_rel}"
+    ))
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -213,7 +261,11 @@ impl CourierClient {
             .body_mut()
             .read_json()
             .map_err(|e| format!("failed to parse JSON from {url}: {e}"))?;
-        Ok(parsed.jobs)
+        Ok(parsed.into_job_ids())
+    }
+
+    pub fn build_file_url(&self, job_id: &str, rel_path: &str) -> Result<String, String> {
+        build_handoff_file_url(&self.base_url, job_id, rel_path)
     }
 
     pub fn fetch_manifest(&self, job_id: &str) -> Result<JobManifest, String> {
@@ -277,7 +329,6 @@ impl CourierClient {
 
         let total_files = planned_targets.len();
         let mut completed_bytes: u64 = 0;
-        let encoded_job_id = percent_encode_segment(&manifest.job_id);
 
         for (idx, (entry, target)) in planned_targets.into_iter().enumerate() {
             let file_index = idx + 1;
@@ -330,11 +381,7 @@ impl CourierClient {
                 }
             }
 
-            let encoded_rel = encode_rel_path_for_url(&entry.rel_path)?;
-            let url = format!(
-                "{}/handoff/jobs/{encoded_job_id}/files/{encoded_rel}",
-                self.base_url
-            );
+            let url = self.build_file_url(&manifest.job_id, &entry.rel_path)?;
             let job_id_ref = &manifest.job_id;
             self.stream_file_verified(&url, &target, entry, |file_bytes| {
                 on_progress(TransferProgress {
@@ -504,5 +551,113 @@ impl CourierClient {
             "acknowledged job delivery to The Courier"
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pending_response_real_courier_object_format() {
+        let raw = r#"{
+            "jobs": [
+                {
+                    "job_id": "a1b2c3d4-e5f6-4789-abcd-0123456789ef",
+                    "status": "pending",
+                    "created_at": "2026-12-25T14:30:00Z",
+                    "finished_at": "2026-12-25T14:35:00Z"
+                },
+                {
+                    "job_id": "11111111-2222-4333-8444-555555555555",
+                    "status": "pending",
+                    "created_at": "2026-12-25T14:36:00Z",
+                    "finished_at": null,
+                    "extra_field": "ignored"
+                }
+            ]
+        }"#;
+
+        let parsed: PendingResponse = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            parsed.into_job_ids(),
+            vec![
+                "a1b2c3d4-e5f6-4789-abcd-0123456789ef".to_string(),
+                "11111111-2222-4333-8444-555555555555".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_pending_response_legacy_string_format() {
+        let raw = r#"{
+            "jobs": [
+                "job-2024-001",
+                "a1b2c3d4-e5f6-4789-abcd-0123456789ef"
+            ]
+        }"#;
+
+        let parsed: PendingResponse = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            parsed.into_job_ids(),
+            vec![
+                "job-2024-001".to_string(),
+                "a1b2c3d4-e5f6-4789-abcd-0123456789ef".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_pending_response_mixed_empty_and_rejects_missing_job_id() {
+        let empty: PendingResponse = serde_json::from_str(r#"{"jobs":[]}"#).unwrap();
+        assert!(empty.into_job_ids().is_empty());
+
+        let mixed: PendingResponse = serde_json::from_str(
+            r#"{
+                "jobs": [
+                    "legacy-job-01",
+                    {
+                        "job_id": "22222222-3333-4444-8555-666666666666",
+                        "status": "pending"
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            mixed.into_job_ids(),
+            vec![
+                "legacy-job-01".to_string(),
+                "22222222-3333-4444-8555-666666666666".to_string(),
+            ]
+        );
+
+        let invalid = serde_json::from_str::<PendingResponse>(r#"{"jobs":[{"status":"pending"}]}"#);
+        assert!(invalid.is_err());
+    }
+
+    #[test]
+    fn builds_file_url_encoding_spaces_ampersand_reserved_and_unicode_segments() {
+        let job_id = "a1b2c3d4-e5f6-4789-abcd-0123456789ef";
+        let rel_path = "music-test/alac/BARELY ALIVE & Kill the Noise/Answer The Phone - Single/01. Answer The Phone.m4a";
+
+        let url = build_handoff_file_url("http://100.64.0.10:8765/", job_id, rel_path).unwrap();
+        assert_eq!(
+            url,
+            "http://100.64.0.10:8765/handoff/jobs/a1b2c3d4-e5f6-4789-abcd-0123456789ef/files/music-test/alac/BARELY%20ALIVE%20%26%20Kill%20the%20Noise/Answer%20The%20Phone%20-%20Single/01.%20Answer%20The%20Phone.m4a"
+        );
+
+        let client = CourierClient::new("http://100.64.0.10:8765", "test-token", 15);
+        assert_eq!(client.build_file_url(job_id, rel_path).unwrap(), url);
+
+        let special_rel = "music-test/Björk & Friends/What? #1 100%/01. Café & Tea.m4a";
+        let special_url = client.build_file_url(job_id, special_rel).unwrap();
+        assert_eq!(
+            special_url,
+            "http://100.64.0.10:8765/handoff/jobs/a1b2c3d4-e5f6-4789-abcd-0123456789ef/files/music-test/Bj%C3%B6rk%20%26%20Friends/What%3F%20%231%20100%25/01.%20Caf%C3%A9%20%26%20Tea.m4a"
+        );
+
+        assert!(client.build_file_url(job_id, "../escape.m4a").is_err());
+        assert!(client.build_file_url("../bad", rel_path).is_err());
     }
 }
