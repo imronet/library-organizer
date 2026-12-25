@@ -10,7 +10,7 @@ use tempfile::tempdir;
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 use library_organizer::config::Config;
-use library_organizer::courier::{AckPayload, JobManifest, ManifestFile, PendingResponse};
+use library_organizer::courier::{AckPayload, JobManifest, ManifestFile, PendingJobEntry, PendingResponse};
 use library_organizer::daemon::{run_local_dir_once, sync_pending_once};
 use library_organizer::organizer::{
     DEFAULT_ALBUMS_DIR, DEFAULT_EPS_DIR, DEFAULT_SINGLES_DIR, MANIFEST_FILENAME,
@@ -89,7 +89,7 @@ fn sha256_bytes(data: &[u8]) -> String {
 
 struct MockCourierState {
     expected_token: String,
-    pending_jobs: Mutex<Vec<String>>,
+    pending_jobs: Mutex<Vec<serde_json::Value>>,
     manifests: Mutex<HashMap<String, JobManifest>>,
     files: Mutex<HashMap<String, Vec<u8>>>,
     acks: Mutex<Vec<AckPayload>>,
@@ -156,7 +156,7 @@ impl MockCourierServer {
 
                 if method == Method::Get && url == "/handoff/pending" {
                     let jobs = state_clone.pending_jobs.lock().unwrap().clone();
-                    let body = serde_json::to_string(&PendingResponse { jobs }).unwrap();
+                    let body = serde_json::to_string(&serde_json::json!({ "jobs": jobs })).unwrap();
                     let _ = req.respond(
                         Response::from_string(body)
                             .with_status_code(StatusCode(200))
@@ -305,11 +305,12 @@ fn end_to_end_handoff_download_verify_organize_ack_and_idempotency() {
         ],
     };
 
-    mock.state
-        .pending_jobs
-        .lock()
-        .unwrap()
-        .push(job_id.to_string());
+    mock.state.pending_jobs.lock().unwrap().push(serde_json::json!({
+        "job_id": job_id,
+        "status": "pending",
+        "created_at": "2026-12-25T14:30:00Z",
+        "finished_at": "2026-12-25T14:35:00Z"
+    }));
     mock.state
         .manifests
         .lock()
@@ -394,11 +395,12 @@ fn sha256_mismatch_aborts_job_and_never_sends_ack() {
         }],
     };
 
-    mock.state
-        .pending_jobs
-        .lock()
-        .unwrap()
-        .push(job_id.to_string());
+    mock.state.pending_jobs.lock().unwrap().push(serde_json::json!({
+        "job_id": job_id,
+        "status": "pending",
+        "created_at": "2026-12-25T14:30:00Z",
+        "finished_at": "2026-12-25T14:35:00Z"
+    }));
     mock.state
         .manifests
         .lock()
@@ -539,11 +541,12 @@ fn daemon_controller_syncs_emits_toast_event_pauses_and_shuts_down_cleanly() {
         }],
     };
 
-    mock.state
-        .pending_jobs
-        .lock()
-        .unwrap()
-        .push(job_id.to_string());
+    mock.state.pending_jobs.lock().unwrap().push(serde_json::json!({
+        "job_id": job_id,
+        "status": "pending",
+        "created_at": "2026-12-25T14:30:00Z",
+        "finished_at": "2026-12-25T14:35:00Z"
+    }));
     mock.state
         .manifests
         .lock()
@@ -610,4 +613,69 @@ fn daemon_controller_syncs_emits_toast_event_pauses_and_shuts_down_cleanly() {
     assert!(!controller.is_paused());
 
     controller.shutdown();
+}
+
+#[test]
+fn real_courier_object_pending_and_encoded_ampersand_file_path_over_http() {
+    let token = "courier-real-contract-token";
+    let mock = MockCourierServer::start(token);
+    let workdir = tempdir().unwrap();
+    let cfg = make_test_config(workdir.path(), &mock.base_url, token);
+
+    let track = build_tagged_flac_bytes(
+        "BARELY ALIVE & Kill the Noise",
+        "Answer The Phone - Single",
+        "2026",
+        1,
+        5,
+    );
+    let job_id = "d9a1c3f0-1234-4567-89ab-cdef01234567";
+    let rel_path = "music-test/alac/BARELY ALIVE & Kill the Noise/Answer The Phone - Single/01. Answer The Phone.flac";
+    let encoded_rel_path = "music-test/alac/BARELY%20ALIVE%20%26%20Kill%20the%20Noise/Answer%20The%20Phone%20-%20Single/01.%20Answer%20The%20Phone.flac";
+
+    let manifest = JobManifest {
+        schema_version: 1,
+        job_id: job_id.to_string(),
+        created_at: "2026-12-25T14:35:00Z".to_string(),
+        files: vec![ManifestFile {
+            rel_path: rel_path.to_string(),
+            size_bytes: track.len() as u64,
+            sha256: sha256_bytes(&track),
+        }],
+    };
+
+    // Real The Courier /handoff/pending object shape with extra fields
+    mock.state.pending_jobs.lock().unwrap().push(serde_json::json!({
+        "job_id": job_id,
+        "status": "pending",
+        "created_at": "2026-12-25T14:30:00Z",
+        "finished_at": "2026-12-25T14:35:00Z"
+    }));
+    mock.state
+        .manifests
+        .lock()
+        .unwrap()
+        .insert(job_id.to_string(), manifest);
+    mock.state
+        .files
+        .lock()
+        .unwrap()
+        .insert(format!("{job_id}/files/{encoded_rel_path}"), track);
+
+    let report = sync_pending_once(&cfg).unwrap();
+    assert_eq!(report.jobs_processed, 1);
+    assert_eq!(report.jobs_failed, 0);
+    assert_eq!(report.organized_count, 1);
+
+    let acks = mock.state.acks.lock().unwrap();
+    assert_eq!(acks.len(), 1);
+    assert_eq!(acks[0].job_id, job_id);
+
+    // Also verify legacy string PendingResponse serialization round-trip
+    let legacy_json = serde_json::to_string(&PendingResponse {
+        jobs: vec![PendingJobEntry::Id(job_id.to_string())],
+    })
+    .unwrap();
+    let parsed_legacy: PendingResponse = serde_json::from_str(&legacy_json).unwrap();
+    assert_eq!(parsed_legacy.into_job_ids(), vec![job_id.to_string()]);
 }
